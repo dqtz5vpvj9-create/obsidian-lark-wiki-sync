@@ -1,11 +1,18 @@
 import { App, normalizePath } from "obsidian";
 
 /**
- * Per-file sync state. Used for the 3-way diff classification:
+ * Per-file sync state. Drives the two-axis change classification (see
+ * `src/sync/decision.ts`):
  *
- *   common ancestor = lastSyncedHash
- *   local           = current vault file hash
- *   remote          = current Lark doc hash (after Lark→Obsidian transform)
+ *   localChanged  = hash(current vault file)  ≠ localBaseHash
+ *   remoteChanged = node.obj_edit_time        ≠ remoteEditTime
+ *
+ * The two axes use different signals on purpose. Local is a content hash —
+ * we have the vault file, hashing it is free. Remote is the wiki node's
+ * `obj_edit_time`, which `wiki nodes list` returns for free: a sync can tell
+ * which docs changed remotely *without fetching their content*. This
+ * replaced the v3 `remoteBaseHash` content-hash, which forced a full fetch
+ * of every doc on every sync just to detect change.
  *
  * Keyed by Lark `nodeToken` so the state survives changes in local path
  * mapping (e.g. renaming `localRoot`, switching to per-space subfolders).
@@ -15,7 +22,15 @@ export interface FileSyncState {
   localPath: string;
   nodeToken: string;
   docToken: string;
-  lastSyncedHash: string;
+  /** Hash of the vault file content (Obsidian-form) at last successful sync. */
+  localBaseHash: string;
+  /** The wiki node's `obj_edit_time` (Unix seconds, as a string) at last
+   *  successful sync — the remote-change signal. */
+  remoteEditTime: string;
+  /** Legacy (schema ≤ v3) content-hash remote baseline. Present only on
+   *  entries written before the v4 migration; the first post-upgrade sync
+   *  uses it once to re-baseline onto `remoteEditTime`, then drops it. */
+  remoteBaseHash?: string;
   lastSyncedAt: string;
 }
 
@@ -26,7 +41,7 @@ export interface StateShape {
   schemaVersion: number;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 4;
 const DEFAULT_STATE: StateShape = { files: {}, schemaVersion: SCHEMA_VERSION };
 
 export class StateStore {
@@ -57,18 +72,40 @@ export class StateStore {
   }
 
   /**
-   * Pre-0.0.11 state was keyed by `localPath`. Re-key by `nodeToken` so the
-   * state survives path-mapping changes. Each entry already carries
-   * `nodeToken` inline so this is a pure rekeying — no data is lost.
+   * Migrate older on-disk state to the current schema.
+   *
+   * - v1 (pre-0.0.11) was keyed by `localPath`; v2 re-keyed by `nodeToken`.
+   * - v3 split the single `lastSyncedHash` into `localBaseHash` +
+   *   `remoteBaseHash` (both content hashes).
+   * - v4 replaced `remoteBaseHash` with `remoteEditTime` (the node's
+   *   `obj_edit_time`). We can't derive an edit time from a hash, so we keep
+   *   the old `remoteBaseHash` as a one-shot legacy fallback: the first
+   *   post-upgrade sync compares it against freshly-fetched content to decide
+   *   if the remote actually changed, then stamps `remoteEditTime` and drops
+   *   `remoteBaseHash`. This avoids a mass spurious pull/conflict on upgrade.
    */
-  private migrate(raw: { files?: Record<string, FileSyncState>; schemaVersion?: number }): StateShape {
+  private migrate(raw: {
+    files?: Record<string, FileSyncState & { lastSyncedHash?: string }>;
+    schemaVersion?: number;
+  }): StateShape {
     if (raw?.schemaVersion === SCHEMA_VERSION && raw.files) {
       return { files: raw.files, schemaVersion: SCHEMA_VERSION };
     }
     const files: Record<string, FileSyncState> = {};
     for (const entry of Object.values(raw?.files ?? {})) {
       if (!entry?.nodeToken) continue; // unsalvageable
-      files[entry.nodeToken] = entry;
+      const legacyHash = entry.lastSyncedHash; // v1/v2 single hash
+      files[entry.nodeToken] = {
+        localPath: entry.localPath,
+        nodeToken: entry.nodeToken,
+        docToken: entry.docToken,
+        localBaseHash: entry.localBaseHash ?? legacyHash ?? "",
+        remoteEditTime: entry.remoteEditTime ?? "",
+        // Kept so the first post-v4 sync can re-baseline without a spurious
+        // pull/conflict. Omitted entirely once the entry is next synced.
+        remoteBaseHash: entry.remoteBaseHash ?? legacyHash,
+        lastSyncedAt: entry.lastSyncedAt,
+      };
     }
     const migratedCount = Object.keys(files).length;
     const droppedCount = Object.keys(raw?.files ?? {}).length - migratedCount;

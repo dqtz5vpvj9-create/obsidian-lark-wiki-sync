@@ -3,9 +3,10 @@ import type { LarkWikiSyncSettings, WikiSpaceConfig } from "../settings";
 import type { LarkCli } from "../lark/LarkCli";
 import type { StateStore, FileSyncState } from "../state/StateStore";
 import { hashString } from "../util/hash";
-import { extractImageTokens, larkToObsidianMarkdown } from "../util/larkToObsidianMd";
+import { extractImageTokens, larkXmlToObsidianMarkdown } from "../util/larkXml";
 import { obsidianToLarkMarkdown } from "../util/obsidianToLarkMd";
 import { hasLarkSyncFalse, matchAnyGlob } from "../util/skipRules";
+import { decide, SyncDecision } from "./decision";
 
 const ATTACHMENTS_SUBFOLDER = "_attachments";
 
@@ -24,22 +25,32 @@ export interface SyncResult {
   errors: SyncError[];
 }
 
+/** The wiki-node fields the engine threads through a plan. `obj_edit_time`
+ *  is the remote-change signal recorded into `FileSyncState`. */
+export interface NodeRef {
+  node_token: string;
+  obj_token: string;
+  title: string;
+  obj_edit_time: string;
+}
+
 /** Items intended for execution after planning. */
 export interface PendingPull {
   space: WikiSpaceConfig;
-  node: { node_token: string; obj_token: string; title: string };
+  node: NodeRef;
   localPath: string;
   remoteMd: string;
+  /** hash(remoteMd) — what the vault file will hash to after the pull. */
   remoteHash: string;
 }
 
 export interface PendingPush {
   space: WikiSpaceConfig;
-  node: { node_token: string; obj_token: string; title: string };
+  node: NodeRef;
   localPath: string;
   /** Markdown as it lives in the vault (Obsidian-form). Hashed for state. */
   localMd: string;
-  /** Markdown rewritten to Lark-flavor (pipe tables → <lark-table>, etc.). Sent to lark-cli. */
+  /** Markdown prepared for lark-cli. With the v2 API this equals `localMd`. */
   pushMd: string;
   localHash: string;
 }
@@ -48,7 +59,7 @@ export type ConflictResolution = "keep-local" | "keep-remote" | "sidecar";
 
 export interface PendingConflict {
   space: WikiSpaceConfig;
-  node: { node_token: string; obj_token: string; title: string };
+  node: NodeRef;
   localPath: string;
   localMd: string;
   remoteMd: string;
@@ -61,9 +72,19 @@ export interface PendingConflict {
 /** Reconcile = "we have a local file matching remote exactly but no state — adopt it." */
 export interface PendingReconcile {
   space: WikiSpaceConfig;
-  node: { node_token: string; obj_token: string };
+  node: NodeRef;
   localPath: string;
   hash: string;
+}
+
+/** Rebaseline = "a legacy (pre-v4) entry is unchanged on both sides; just
+ *  stamp its `remoteEditTime` so it stops re-fetching every sync." No content
+ *  is written anywhere. */
+export interface PendingRebaseline {
+  space: WikiSpaceConfig;
+  node: NodeRef;
+  localPath: string;
+  localBaseHash: string;
 }
 
 export interface SyncPlan {
@@ -71,6 +92,7 @@ export interface SyncPlan {
   pushes: PendingPush[];
   conflicts: PendingConflict[];
   reconciles: PendingReconcile[];
+  rebaselines: PendingRebaseline[];
   skipped: number;
 }
 
@@ -155,7 +177,8 @@ export class SyncEngine {
         pulled: plan.pulls.length,
         pushed: plan.pushes.length,
         conflicts: plan.conflicts.length,
-        skipped: plan.skipped,
+        // Rebaselines are invisible housekeeping — count them as skips.
+        skipped: plan.skipped + plan.rebaselines.length,
         reconciled: plan.reconciles.length,
         errors: [],
       };
@@ -175,6 +198,7 @@ export class SyncEngine {
       pushes: [],
       conflicts: [],
       reconciles: [],
+      rebaselines: [],
       skipped: 0,
     };
 
@@ -207,14 +231,27 @@ export class SyncEngine {
       pulled: 0,
       pushed: 0,
       conflicts: 0,
-      skipped: plan.skipped,
+      skipped: plan.skipped + plan.rebaselines.length,
       reconciled: 0,
       errors: [],
     };
 
     for (const r of plan.reconciles) {
-      this.recordSync(r.localPath, r.node.node_token, r.node.obj_token, r.hash);
+      // Reconcile only fires when localHash === remoteHash.
+      this.recordSync(r.localPath, r.node.node_token, r.node.obj_token, {
+        localBaseHash: r.hash,
+        remoteEditTime: r.node.obj_edit_time,
+      });
       result.reconciled++;
+    }
+
+    // Rebaselines: legacy (pre-v4) entries unchanged on both sides — just
+    // stamp the new remoteEditTime so they stop re-fetching every sync.
+    for (const rb of plan.rebaselines) {
+      this.recordSync(rb.localPath, rb.node.node_token, rb.node.obj_token, {
+        localBaseHash: rb.localBaseHash,
+        remoteEditTime: rb.node.obj_edit_time,
+      });
     }
 
     for (let i = 0; i < plan.pulls.length; i++) {
@@ -228,7 +265,11 @@ export class SyncEngine {
       });
       try {
         await this.writeLocal(p.localPath, p.remoteMd);
-        this.recordSync(p.localPath, p.node.node_token, p.node.obj_token, p.remoteHash);
+        // The vault file now holds remoteMd; the remote is at obj_edit_time.
+        this.recordSync(p.localPath, p.node.node_token, p.node.obj_token, {
+          localBaseHash: p.remoteHash,
+          remoteEditTime: p.node.obj_edit_time,
+        });
         result.pulled++;
       } catch (err) {
         const message = (err as Error).message ?? String(err);
@@ -248,9 +289,15 @@ export class SyncEngine {
       });
       try {
         await this.lark.updateDoc(p.node.obj_token, p.pushMd, "overwrite");
-        // Hash the obsidian-form, not the lark-form — that's what the next
-        // pull will see after we re-transform Lark's stored content.
-        this.recordSync(p.localPath, p.node.node_token, p.node.obj_token, p.localHash);
+        // Capture the node's new obj_edit_time as the remote baseline so the
+        // next sync doesn't see our own write as a remote change. If this
+        // throws, state is left untouched; the next sync re-pushes (overwrite
+        // is idempotent).
+        const verified = await this.captureRemoteBaseline(
+          p.node.node_token,
+          p.localHash,
+        );
+        this.recordSync(p.localPath, p.node.node_token, p.node.obj_token, verified);
         result.pushed++;
       } catch (err) {
         const message = (err as Error).message ?? String(err);
@@ -315,9 +362,6 @@ export class SyncEngine {
     );
 
     const effectiveRoot = this.effectiveRoot(space);
-    const attachmentsRel = `${effectiveRoot}/${ATTACHMENTS_SUBFOLDER}`;
-    const attachmentsAbs = this.resolveAttachmentsAbsolutePath(space);
-    const existingAttachments = await this.scanAttachmentsCache(attachmentsRel);
 
     // node_token → doc title, used to rewrite intra-wiki links into Obsidian
     // wikilinks during the Lark→Obsidian transform. Seed from state (already
@@ -332,6 +376,18 @@ export class SyncEngine {
     for (const n of nodes) {
       if (n.obj_type === "docx" && n.title) nodeTitleMap[n.node_token] = n.title;
     }
+
+    // Attachment plumbing is only touched when a doc is actually fetched, so
+    // resolve it lazily — a no-change sync does zero attachment I/O.
+    let attachmentsRel: string | undefined;
+    let attachmentsAbs: string | undefined;
+    let existingAttachments: Record<string, string> | undefined;
+    const ensureAttachments = async () => {
+      if (existingAttachments) return;
+      attachmentsRel = `${effectiveRoot}/${ATTACHMENTS_SUBFOLDER}`;
+      attachmentsAbs = this.resolveAttachmentsAbsolutePath(space);
+      existingAttachments = await this.scanAttachmentsCache(attachmentsRel);
+    };
 
     let classified = 0;
     const totalDocx = nodes.filter((n) => n.obj_type === "docx").length;
@@ -356,18 +412,16 @@ export class SyncEngine {
       }
 
       const existing = this.state.get(node.node_token);
+      const editTime = String(node.obj_edit_time ?? "");
+      const nodeRef: NodeRef = {
+        node_token: node.node_token,
+        obj_token: node.obj_token,
+        title: node.title,
+        obj_edit_time: editTime,
+      };
 
       try {
-        const rawMd = await this.lark.fetchDoc(node.obj_token);
-        const imageMap = await this.resolveImageMap(
-          rawMd,
-          attachmentsRel,
-          attachmentsAbs,
-          existingAttachments,
-        );
-        const remoteMd = larkToObsidianMarkdown(rawMd, { imageMap, nodeTitleMap });
-        const remoteHash = hashString(remoteMd);
-
+        // Local side — always cheap, no network.
         const localFile = this.app.vault.getAbstractFileByPath(localPath);
         const localMd =
           localFile instanceof TFile ? await this.app.vault.read(localFile) : null;
@@ -381,83 +435,130 @@ export class SyncEngine {
           continue;
         }
 
-        // No prior state — this is a first-sync discovery for this node.
+        // Remote-change detection via obj_edit_time — no fetch needed. A doc
+        // is fetched only when we genuinely need its content: first sight of
+        // the node, the edit time moved, or a legacy (pre-v4) entry that must
+        // still be re-baselined off its old content hash.
+        const isLegacy =
+          !!existing && !existing.remoteEditTime && existing.remoteBaseHash !== undefined;
+        const editTimeChanged =
+          !!existing && !!existing.remoteEditTime && editTime !== existing.remoteEditTime;
+        const mustFetch = !existing || editTimeChanged || isLegacy;
+
+        let remoteMd: string | null = null;
+        let remoteHash: string | null = null;
+        if (mustFetch) {
+          await ensureAttachments();
+          const rawXml = await this.lark.fetchDoc(node.obj_token);
+          const imageMap = await this.resolveImageMap(
+            rawXml,
+            attachmentsRel!,
+            attachmentsAbs!,
+            existingAttachments!,
+          );
+          remoteMd = larkXmlToObsidianMarkdown(rawXml, { imageMap, nodeTitleMap });
+          remoteHash = hashString(remoteMd);
+        }
+
+        // No prior state — first-sync discovery for this node.
         if (!existing) {
           if (!localFile) {
-            // New pull.
-            plan.pulls.push({ space, node, localPath, remoteMd, remoteHash });
+            plan.pulls.push({
+              space, node: nodeRef, localPath,
+              remoteMd: remoteMd!, remoteHash: remoteHash!,
+            });
             continue;
           }
           if (localHash === remoteHash) {
             // Local file matches remote exactly: silently adopt it.
-            plan.reconciles.push({
-              space,
-              node: { node_token: node.node_token, obj_token: node.obj_token },
-              localPath,
-              hash: remoteHash,
-            });
+            plan.reconciles.push({ space, node: nodeRef, localPath, hash: remoteHash! });
             continue;
           }
           // Local file exists with different content — genuine collision.
           plan.conflicts.push({
             space,
-            node,
+            node: nodeRef,
             localPath,
             localMd: localMd!,
-            remoteMd,
+            remoteMd: remoteMd!,
             prev: {
               localPath,
               nodeToken: node.node_token,
               docToken: node.obj_token,
-              lastSyncedHash: "",
+              localBaseHash: "",
+              remoteEditTime: "",
               lastSyncedAt: "",
             },
           });
           continue;
         }
 
-        const base = existing.lastSyncedHash;
-        const localChanged = localHash !== null && localHash !== base;
-        const remoteChanged = remoteHash !== base;
+        // Existing entry — two-axis classification. `localChanged` is a
+        // content-hash compare (we have the file); `remoteChanged` is the
+        // obj_edit_time compare, except for legacy entries which get one
+        // content-hash compare to re-baseline cleanly.
+        const localChanged = localHash !== null && localHash !== existing.localBaseHash;
+        const remoteChanged = !mustFetch
+          ? false
+          : isLegacy
+            ? remoteHash !== existing.remoteBaseHash
+            : true;
 
-        if (!localChanged && !remoteChanged) {
-          plan.skipped++;
-          continue;
-        }
+        switch (decide(localChanged, remoteChanged, true)) {
+          case SyncDecision.NoChange:
+            if (isLegacy) {
+              // Unchanged on both sides, but the legacy entry still needs its
+              // remoteEditTime stamped so it stops re-fetching every sync.
+              plan.rebaselines.push({
+                space,
+                node: nodeRef,
+                localPath,
+                localBaseHash: existing.localBaseHash,
+              });
+            } else {
+              plan.skipped++;
+            }
+            break;
 
-        if (remoteChanged && !localChanged) {
-          plan.pulls.push({ space, node, localPath, remoteMd, remoteHash });
-          continue;
-        }
+          case SyncDecision.PullRemote:
+            plan.pulls.push({
+              space, node: nodeRef, localPath,
+              remoteMd: remoteMd!, remoteHash: remoteHash!,
+            });
+            break;
 
-        if (!remoteChanged && localChanged) {
-          if (this.settings.direction === "pull") {
-            plan.skipped++;
-            continue;
+          case SyncDecision.PushLocal: {
+            if (this.settings.direction === "pull") {
+              plan.skipped++;
+              break;
+            }
+            plan.pushes.push({
+              space,
+              node: nodeRef,
+              localPath,
+              localMd: localMd!,
+              pushMd: obsidianToLarkMarkdown(localMd!),
+              localHash: localHash!,
+            });
+            break;
           }
-          const knownImages = new Set(Object.values(existingAttachments));
-          const pushMd = obsidianToLarkMarkdown(localMd!, {
-            knownImageFilenames: knownImages,
-          });
-          plan.pushes.push({
-            space,
-            node,
-            localPath,
-            localMd: localMd!,
-            pushMd,
-            localHash: localHash!,
-          });
-          continue;
-        }
 
-        plan.conflicts.push({
-          space,
-          node,
-          localPath,
-          localMd: localMd!,
-          remoteMd,
-          prev: existing,
-        });
+          case SyncDecision.BothModified:
+            plan.conflicts.push({
+              space,
+              node: nodeRef,
+              localPath,
+              localMd: localMd!,
+              remoteMd: remoteMd!,
+              prev: existing,
+            });
+            break;
+
+          case SyncDecision.NewFile:
+            // Unreachable: hasBase is true in this branch. Listed so the
+            // switch stays exhaustive if SyncDecision grows.
+            break;
+        }
       } catch (err) {
         console.error(`LarkWikiSync: classify failed on ${localPath}`, err);
       }
@@ -521,12 +622,12 @@ export class SyncEngine {
   }
 
   private async resolveImageMap(
-    rawMd: string,
+    rawXml: string,
     relFolder: string,
     absFolder: string,
     cache: Record<string, string>,
   ): Promise<Record<string, string>> {
-    const tokens = extractImageTokens(rawMd);
+    const tokens = extractImageTokens(rawXml);
     if (tokens.length === 0) return {};
 
     const map: Record<string, string> = {};
@@ -590,30 +691,65 @@ export class SyncEngine {
     localPath: string,
     nodeToken: string,
     docToken: string,
-    hash: string,
+    baseline: { localBaseHash: string; remoteEditTime: string },
   ): void {
     const entry: FileSyncState = {
       localPath,
       nodeToken,
       docToken,
-      lastSyncedHash: hash,
+      localBaseHash: baseline.localBaseHash,
+      remoteEditTime: baseline.remoteEditTime,
+      // `remoteBaseHash` deliberately omitted — recording an entry drops the
+      // legacy field, completing the v3→v4 migration for this node.
       lastSyncedAt: new Date().toISOString(),
     };
     this.state.upsert(entry);
+  }
+
+  /**
+   * After a push, capture the node's new `obj_edit_time` as the remote
+   * baseline so the next sync doesn't see our own write as a remote change.
+   * `getNode` succeeding also confirms the node still exists. With remote
+   * change keyed on `obj_edit_time`, the fresh edit time is all the post-push
+   * state we need — no content readback.
+   *
+   * If `obj_edit_time` came back stale (Lark eventual consistency right after
+   * a write), the worst case is one spurious pull next sync that re-writes
+   * content-equivalent markdown — non-destructive, and it self-heals.
+   */
+  private async captureRemoteBaseline(
+    nodeToken: string,
+    localHash: string,
+  ): Promise<{ localBaseHash: string; remoteEditTime: string }> {
+    const node = await this.lark.getNode(nodeToken);
+    const editTime = node?.obj_edit_time;
+    if (!editTime) {
+      throw new Error("push verification failed: getNode returned no obj_edit_time");
+    }
+    return { localBaseHash: localHash, remoteEditTime: String(editTime) };
   }
 
   private async handleConflict(c: PendingConflict): Promise<void> {
     const action: ConflictResolution = c.resolution ?? this.policyToResolution();
     switch (action) {
       case "keep-local": {
-        const pushMd = obsidianToLarkMarkdown(c.localMd, { knownImageFilenames: new Set() });
+        const pushMd = obsidianToLarkMarkdown(c.localMd);
         await this.lark.updateDoc(c.node.obj_token, pushMd, "overwrite");
-        this.recordSync(c.localPath, c.node.node_token, c.node.obj_token, hashString(c.localMd));
+        // Same post-push baseline capture as a normal push.
+        const verified = await this.captureRemoteBaseline(
+          c.node.node_token,
+          hashString(c.localMd),
+        );
+        this.recordSync(c.localPath, c.node.node_token, c.node.obj_token, verified);
         return;
       }
       case "keep-remote": {
         await this.writeLocal(c.localPath, c.remoteMd);
-        this.recordSync(c.localPath, c.node.node_token, c.node.obj_token, hashString(c.remoteMd));
+        // remoteMd is now on disk; the remote is at the node's obj_edit_time.
+        this.recordSync(c.localPath, c.node.node_token, c.node.obj_token, {
+          localBaseHash: hashString(c.remoteMd),
+          remoteEditTime: c.node.obj_edit_time,
+        });
         return;
       }
       case "sidecar":
